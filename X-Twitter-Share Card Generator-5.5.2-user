@@ -1,0 +1,1459 @@
+// ==UserScript==
+// @name         X / Twitter · Share Card Generator
+// @namespace    https://github.com/liduoduo/twitter-share-card
+// @version      5.5.2
+// @require      https://cdn.jsdelivr.net/npm/dom-to-image-more@3.3.0/src/dom-to-image-more.js
+// @description  生成精美手机比例分享卡片，自动适配字体大小，支持图片，三种主题，自动复制剪贴板
+// @author       Liduoduo
+// @match        https://twitter.com/*
+// @match        https://x.com/*
+// @grant        GM_xmlhttpRequest
+// @connect      pbs.twimg.com
+// @connect      ton.twimg.com
+// @connect      cdn.jsdelivr.net
+// @run-at       document-idle
+// ==/UserScript==
+
+/* Generated: 2026-03-25 12:00 */
+
+(function () {
+  'use strict';
+
+  const BTN_ATTR = 'data-sharecard-injected';
+
+  /* ── Layout constants ── */
+  const CARD_W   = 390;
+  const SIDE_PAD = 28;
+  const TOP_PAD  = 18;   // top padding (no logo row)
+  const BOT_PAD  = 16;   // below author row
+  const LOGO_H   = 0;    // unused — logo moved to author row
+  const LOGO_GAP = 0;    // unused
+  const TEXT_GAP = 14;   // gap between content bottom and separator
+  const SEP_GAP  = 10;   // gap between separator and author row
+  const AUTHOR_H = 52;   // author strip height (2 lines)
+
+  // Y where content starts (no logo row overhead)
+  const Y_CONTENT = TOP_PAD;  // 22
+
+  // Fixed chrome below content
+  const BOT_CHROME = TEXT_GAP + 1 + SEP_GAP + AUTHOR_H + BOT_PAD;  // 105
+
+  // Ratio defines *minimum* card height; content always wins
+  const RATIOS = { '1:1': 1, '4:5': 5 / 4, '9:16': 16 / 9 };
+  const DEFAULT_RATIO = '4:5';
+
+  const FONT_STACK = `-apple-system,"PingFang SC","Hiragino Sans GB","Noto Sans SC","Segoe UI",sans-serif`;
+  const EMOJI_FONT = `"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif`;
+
+  /* ── Themes ── */
+  const THEMES = {
+    glow: {
+      label: '光晕',
+      bg0: '#f8f4ff', bg1: '#ffe8f0',
+      bgMesh: true,
+      meshC1: 'rgba(167,139,250,0.32)', meshC2: 'rgba(251,113,133,0.22)',
+      text: '#1e1033', sub: '#2d1255', meta: 'rgba(124,58,237,0.6)',
+      accent: '#a78bfa', accentEnd: '#f472b6',
+      quote: 'rgba(167,139,250,0.08)',
+      sep: 'rgba(100,60,160,0.14)', dot: 'rgba(167,139,250,0.15)',
+      like: '#f43f5e', views: '#7c3aed',
+      titleWeight: '700', noQuoteMark: true,
+    },
+    ink: {
+      label: '墨色',
+      bg0: '#0f0f14', bg1: '#0a0a0f',
+      text: '#e2e8f0', sub: '#cbd5e1', meta: '#475569',
+      accent: '#38bdf8', accentEnd: '#818cf8', accentEnd2: '#f472b6',
+      quote: 'rgba(56,189,248,0.07)',
+      sep: 'rgba(255,255,255,0.08)', dot: 'rgba(255,255,255,0.04)',
+      like: '#fb7185', views: '#38bdf8',
+      rainbowStripe: true,
+    },
+    editorial: {
+      label: '编辑',
+      bg0: '#fafaf8', bg1: '#fafaf8',
+      text: '#111', sub: '#1a1a1a', meta: '#999',
+      accent: '#1a1a1a', accentEnd: '#1a1a1a',
+      quote: 'rgba(0,0,0,0.04)',
+      sep: '#e8e4dc', dot: 'rgba(0,0,0,0)',
+      like: '#c0392b', views: '#888',
+      editorialMode: true, titleWeight: '800',
+      noQuoteMark: true, noDotGrid: true, noTopStripe: true,
+      bodyFont: '"Georgia","STSong","Times New Roman",serif',
+    },
+    frosted: {
+      label: '磨砂',
+      bg0: '#ffffff', bg1: '#f5f3ff',
+      text: '#1e1b4b', sub: '#1e1b4b', meta: 'rgba(99,102,241,0.65)',
+      accent: '#6366f1', accentEnd: '#ec4899',
+      quote: 'rgba(99,102,241,0.06)',
+      sep: 'rgba(99,102,241,0.18)', dot: 'rgba(99,102,241,0.08)',
+      like: '#6366f1', views: '#6366f1',
+      gradientBorder: true, titleWeight: '600', noQuoteMark: true,
+    },
+  };
+  const DEFAULT_THEME = 'glow';
+  const THEME_KEYS = Object.keys(THEMES);
+
+
+  /* ══════════════════════════════════════════
+     STYLES  (modal UI only)
+  ══════════════════════════════════════════ */
+  function injectStyles() {
+    if (document.getElementById('sc-s')) return;
+    const s = document.createElement('style');
+    s.id = 'sc-s';
+    s.textContent = `
+      .sc-btn {
+        display:inline-flex; align-items:center; gap:4px;
+        cursor:pointer; background:none; border:none;
+        padding:5px 7px; border-radius:9999px;
+        color:#536471; font-size:13px; font-family:inherit;
+        transition:background .15s,color .15s;
+      }
+      .sc-btn:hover { background:rgba(29,155,240,.1); color:#1d9bf0; }
+
+      #sc-ov {
+        position:fixed; inset:0; z-index:999999;
+        background:rgba(4,8,18,.78);
+        backdrop-filter:blur(18px) saturate(160%);
+        display:flex; align-items:center; justify-content:center;
+        animation:sc-fi .18s ease;
+      }
+      @keyframes sc-fi { from{opacity:0} to{opacity:1} }
+
+      #sc-inner {
+        display:flex; flex-direction:column; align-items:center; gap:12px;
+        animation:sc-up .22s cubic-bezier(.22,.68,0,1.15);
+        max-height:96vh;
+      }
+      @keyframes sc-up {
+        from{transform:translateY(16px);opacity:0}
+        to{transform:translateY(0);opacity:1}
+      }
+
+      #sc-cvwrap {
+        overflow:hidden;
+        border-radius:18px;
+        box-shadow:0 0 0 1px rgba(255,255,255,.08), 0 28px 64px rgba(0,0,0,.7);
+        max-width:min(390px, 86vw);
+        max-height:68vh;
+      }
+      #sc-cvwrap canvas {
+        display:block;
+        width:100% !important;
+        height:auto !important;
+      }
+
+      #sc-ctrl {
+        display:flex; align-items:center; gap:4px;
+        background:rgba(255,255,255,.06);
+        border:1px solid rgba(255,255,255,.09);
+        border-radius:9999px; padding:4px 6px;
+      }
+      #sc-ctrl .sc-div { width:1px; height:13px; background:rgba(255,255,255,.12); margin:0 2px; }
+
+      .sc-pill {
+        padding:5px 13px; border-radius:9999px; border:none;
+        font-size:11.5px; font-weight:600; cursor:pointer;
+        background:transparent; color:rgba(255,255,255,.45);
+        transition:background .15s,color .15s;
+      }
+      .sc-pill[data-r].on  { background:#1d9bf0; color:#fff; }
+      .sc-pill[data-th="glow"].on      { background:#a78bfa; color:#fff; }
+      .sc-pill[data-th="ink"].on       { background:#0f0f14; color:#38bdf8; border:1px solid #38bdf8; }
+      .sc-pill[data-th="editorial"].on { background:#1a1a1a; color:#fff; }
+      .sc-pill[data-th="frosted"].on   { background:#6366f1; color:#fff; }
+      .sc-pill[data-mosaic].on { background:#374151; color:#fff; }
+
+      .sc-acts {
+        display:flex; gap:7px; align-items:center; width:100%; padding:0 1px;
+      }
+      .sc-toast {
+        font-size:11.5px; color:#4ade80; margin-right:auto;
+        opacity:0; transition:opacity .25s; white-space:nowrap;
+      }
+      .sc-toast.on { opacity:1; }
+
+      .sc-ab {
+        padding:7px 18px; border-radius:9999px; border:none;
+        cursor:pointer; font-size:12.5px; font-weight:600;
+        transition:opacity .15s,transform .1s; white-space:nowrap;
+      }
+      .sc-ab:active { transform:scale(.95); }
+      .sc-ab.p { background:#1d9bf0; color:#fff; }
+      .sc-ab.g {
+        background:rgba(255,255,255,.11); color:rgba(255,255,255,.8);
+        border:1px solid rgba(255,255,255,.14);
+      }
+      .sc-ab:hover { opacity:.82; }
+
+      /* ── Multi-select mode ── */
+      .sc-sel-overlay {
+        position:absolute; inset:0; z-index:9999;
+        border:2.5px solid transparent;
+        border-radius:12px; pointer-events:none;
+        transition:border-color .15s, background .15s;
+      }
+      article.sc-selected .sc-sel-overlay {
+        border-color:#1d9bf0;
+        background:rgba(29,155,240,0.07);
+      }
+      article.sc-selectable { position:relative; cursor:pointer; }
+      article.sc-selectable:hover .sc-sel-overlay {
+        border-color:rgba(29,155,240,0.4);
+      }
+
+      #sc-multibar {
+        position:fixed; bottom:24px; left:50%; transform:translateX(-50%);
+        z-index:999998;
+        display:flex; align-items:center; gap:10px;
+        background:rgba(15,23,42,.92);
+        backdrop-filter:blur(16px);
+        border:1px solid rgba(255,255,255,.12);
+        border-radius:9999px;
+        padding:10px 18px;
+        box-shadow:0 8px 32px rgba(0,0,0,.5);
+        animation:sc-up .2s cubic-bezier(.22,.68,0,1.15);
+        font-family:-apple-system,"PingFang SC",sans-serif;
+      }
+      #sc-multibar .sc-mc { font-size:13px; color:rgba(255,255,255,.7); }
+      #sc-multibar .sc-mc b { color:#fff; }
+      #sc-multibar .sc-mb {
+        padding:7px 16px; border-radius:9999px; border:none;
+        cursor:pointer; font-size:13px; font-weight:600;
+        transition:opacity .15s;
+      }
+      #sc-multibar .sc-mb:hover { opacity:.82; }
+      #sc-multibar .sc-mb.p { background:#1d9bf0; color:#fff; }
+      #sc-multibar .sc-mb.g {
+        background:rgba(255,255,255,.12); color:rgba(255,255,255,.8);
+      }
+    `;
+    document.head.appendChild(s);
+  }
+
+  /* ══════════════════════════════════════════
+     DATA EXTRACTION
+  ══════════════════════════════════════════ */
+  // Walk DOM nodes, replacing Twitter's <img> emoji with their alt character
+  function extractTextWithEmoji(el) {
+    let text = '';
+    for (const node of el.childNodes) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        text += node.textContent;
+      } else if (node.nodeName === 'IMG') {
+        // Twitter replaces emoji with <img alt="👏" src="...twimg.com/emoji/...">
+        const alt = node.getAttribute('alt');
+        if (alt) text += alt;
+      } else if (node.nodeName === 'BR') {
+        text += '\n';
+      } else {
+        text += extractTextWithEmoji(node);
+      }
+    }
+    return text.trim();
+  }
+
+  async function extractTweetData(article) {
+    // ── Auto-expand truncated tweets ("Show more" / "展开") ──
+    // Twitter collapses long tweets in timeline; click expand before reading text
+    const showMoreBtn = article.querySelector(
+      '[data-testid="tweet-text-show-more-link"], ' +
+      'div[role="button"] span[class*="show-more"], ' +
+      'a[href*="/status/"][role="link"] > span'   // tweet permalink that acts as expand
+    );
+    // More reliable: look for any <a> or button whose text is "Show more" / "展开" / "更多"
+    const expandBtn = (() => {
+      for (const el of article.querySelectorAll('[role="button"],[role="link"]')) {
+        const t = el.innerText?.trim();
+        if (t === 'Show more' || t === '展开' || t === '更多' || t === 'Show More') return el;
+      }
+      return showMoreBtn;
+    })();
+    if (expandBtn) {
+      expandBtn.click();
+      // Wait a tick for React to re-render
+      await new Promise(r => setTimeout(r, 80));
+    }
+
+    // Name / handle
+    const nameEl = article.querySelector('[data-testid="User-Name"]');
+    let displayName = '', handle = '';
+    if (nameEl) {
+      displayName = nameEl.querySelectorAll('span')[0]?.innerText?.trim() || '';
+      handle = nameEl.querySelector('a[href*="/"]')?.getAttribute('href')?.replace('/', '') || '';
+      for (const sp of nameEl.querySelectorAll('span'))
+        if (sp.innerText.startsWith('@')) { handle = sp.innerText.trim(); break; }
+      if (handle && !handle.startsWith('@')) handle = '@' + handle;
+    }
+
+    // Avatar
+    const avatarImg = article.querySelector(
+      '[data-testid="Tweet-User-Avatar"] img,[data-testid="UserAvatar-Container"] img'
+    );
+
+    // Text
+    const textEl = article.querySelector('[data-testid="tweetText"]');
+
+    // Time
+    let timeStr = '';
+    const timeEl = article.querySelector('time');
+    if (timeEl) {
+      const dt = new Date(timeEl.getAttribute('datetime'));
+      if (!isNaN(dt)) timeStr = dt.toLocaleString('zh-CN', {
+        year: 'numeric', month: '2-digit', day: '2-digit',
+        hour: '2-digit', minute: '2-digit'
+      });
+    }
+
+    // Likes
+    let likes = '';
+    const likeEl = article.querySelector('[data-testid="like"]');
+    if (likeEl) {
+      const sp = likeEl.querySelector(
+        '[data-testid="app-text-transition-container"] span span,span[data-testid="app-text-transition-container"] span'
+      );
+      if (sp) likes = sp.innerText.trim();
+    }
+    if (!likes) {
+      const m = (likeEl?.getAttribute('aria-label') || '').match(/(\d[\d,]*)/);
+      if (m) likes = m[1];
+    }
+
+    // Views — grab the number span directly from the analytics link
+    let views = '';
+    const analyticsLink = article.querySelector('a[href*="/analytics"]');
+    if (analyticsLink) {
+      const numSpan = analyticsLink.querySelector(
+        '[data-testid="app-text-transition-container"] span span'
+      );
+      if (numSpan) views = numSpan.innerText.trim();
+    }
+    if (!views) {
+      const viewsEl = article.querySelector('[data-testid="views"]');
+      if (viewsEl) {
+        const sp = viewsEl.querySelector('[data-testid="app-text-transition-container"] span span');
+        if (sp) views = sp.innerText.trim();
+      }
+    }
+
+    // Images — cast a wide net to catch native photos, card embeds, and quoted-tweet cards
+    const IMG_SELECTORS = [
+      '[data-testid="tweetPhoto"] img',
+      '[data-testid="card.layoutLarge.media"] img',
+      '[data-testid="card.layoutSmall.media"] img',
+      // Twitter card / link preview images
+      '[data-testid="card-image-large"] img',
+      'div[data-testid^="card"] img',
+      // Fallback: any img inside the tweet whose src is a pbs.twimg.com media URL
+    ].join(',');
+    const tweetImages = [], seen = new Set();
+    for (const el of article.querySelectorAll(IMG_SELECTORS)) {
+      let url = (el.src || '')
+        .replace(/&name=\w+$/, '&name=medium')
+        .replace(/\?format=(\w+)&name=\w+/, '?format=$1&name=medium');
+      // Skip tiny avatars / icons (< 100px rendered)
+      if (!url || seen.has(url)) continue;
+      if (el.naturalWidth > 0 && el.naturalWidth < 80) continue;
+      if (el.closest('[data-testid="Tweet-User-Avatar"],[data-testid="UserAvatar-Container"]')) continue;
+      seen.add(url); tweetImages.push(url);
+    }
+    // Also try pbs.twimg media links not attached to <img> (preview cards rendered as background)
+    for (const el of article.querySelectorAll('[style*="pbs.twimg.com"]')) {
+      const m = (el.style.backgroundImage || '').match(/url\(["']?(https:\/\/pbs\.twimg\.com\/media\/[^"')]+)["']?\)/);
+      if (m) {
+        let url = m[1].replace(/&name=\w+/, '&name=medium').replace(/\?format=(\w+)&name=\w+/, '?format=$1&name=medium');
+        if (!seen.has(url)) { seen.add(url); tweetImages.push(url); }
+      }
+    }
+
+    return {
+      displayName, handle,
+      avatarSrc: avatarImg?.src || '',
+      tweetText: textEl ? extractTextWithEmoji(textEl) : '',
+      timeStr, likes, views, tweetImages
+    };
+  }
+
+  /* ══════════════════════════════════════════
+     IMAGE LOADER  (CORS bypass via blob)
+  ══════════════════════════════════════════ */
+  function fetchImgBlob(url) {
+    if (typeof GM_xmlhttpRequest !== 'undefined') {
+      return new Promise((res, rej) => GM_xmlhttpRequest({
+        method: 'GET', url, responseType: 'blob',
+        onload(r) {
+          if (r.status >= 200 && r.status < 300) {
+            const img = new Image();
+            img.onload = () => res(img); img.onerror = rej;
+            img.src = URL.createObjectURL(r.response);
+          } else rej(new Error('HTTP ' + r.status));
+        },
+        onerror: rej
+      }));
+    }
+    return fetch(url, { mode: 'cors' }).then(r => r.blob()).then(blob => new Promise((res, rej) => {
+      const img = new Image(); img.onload = () => res(img); img.onerror = rej;
+      img.src = URL.createObjectURL(blob);
+    }));
+  }
+  async function loadImgs(urls) {
+    const out = [];
+    for (const u of urls) { try { out.push(await fetchImgBlob(u)); } catch {} }
+    return out;
+  }
+
+  /* ══════════════════════════════════════════
+     CJK-AWARE WRAP
+  ══════════════════════════════════════════ */
+  const CJK = /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef\u3400-\u4dbf]/;
+  function tokenize(s) {
+    // Split into tokens that can serve as wrap points:
+    //   - Each CJK character is its own token (wrap anywhere)
+    //   - Non-CJK runs are split by spaces into words (wrap at word boundary)
+    //     but we keep the trailing space attached to the word so measureText stays accurate
+    const t = []; let b = '';
+    for (const c of s) {
+      if (CJK.test(c)) {
+        if (b) { t.push(b); b = ''; }
+        t.push(c);
+      } else if (c === ' ') {
+        // flush current word + attach the space (so next word starts clean)
+        t.push(b + c); b = '';
+      } else {
+        b += c;
+      }
+    }
+    if (b) t.push(b);
+    return t;
+  }
+  function wrapLines(ctx, text, maxW) {
+    const lines = [];
+    for (const raw of text.split('\n')) {
+      if (!raw.trim()) { lines.push(''); continue; }
+      let line = '';
+      for (const tok of tokenize(raw)) {
+        const test = line + tok;
+        if (ctx.measureText(test).width > maxW && line !== '') {
+          lines.push(line); line = tok.trimStart?.() ?? tok;
+        } else line = test;
+      }
+      if (line !== '') lines.push(line);
+    }
+    return lines;
+  }
+
+  /* ══════════════════════════════════════════
+     AUTO FONT SIZE  (binary search)
+     Finds largest fs in [minFs,maxFs] where
+     the wrapped text block fits in targetH.
+  ══════════════════════════════════════════ */
+  function blockH(lines, fs) {
+    const lh = fs * 1.72; let h = 0, prev = false;
+    for (const l of lines) {
+      if (l === '') { if (!prev) h += lh * 0.42; prev = true; }
+      else { h += lh; prev = false; }
+    }
+    return h;
+  }
+
+  function autoFontSize(text, textW, targetH, minFs = 11, maxFs = 28) {
+    const mctx = document.createElement('canvas').getContext('2d');
+    let lo = minFs, hi = maxFs, best = minFs;
+    while (lo <= hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      mctx.font = `400 ${mid}px ${FONT_STACK}`;
+      if (blockH(wrapLines(mctx, text, textW), mid) <= targetH) { best = mid; lo = mid + 1; }
+      else hi = mid - 1;
+    }
+    return best;
+  }
+
+  /* ── Format stat numbers: ≥1000 → "1.2k" ── */
+  function formatStat(raw) {
+    if (!raw) return '';
+    let s = String(raw).trim();
+    // "62.7万" → 627k
+    const wanMatch = s.match(/^([\d.]+)万$/);
+    if (wanMatch) {
+      const n = parseFloat(wanMatch[1]) * 10000;
+      return (n / 1000).toFixed(n >= 100000 ? 0 : 1).replace(/\.0$/, '') + 'k';
+    }
+    const n = parseFloat(s.replace(/,/g, ''));
+    if (isNaN(n)) return s;
+    if (n >= 1000) return (n / 1000).toFixed(1).replace(/\.0$/, '') + 'k';
+    return String(Math.round(n));
+  }
+
+  /* ══════════════════════════════════════════
+     IMAGE LAYOUT  — aspect-ratio aware
+     Returns { cells:[{x,y,w,h,img}], totalH }
+     Layouts:
+       1 img  — full width, native ratio (cap 300px)
+       2 imgs — side by side, same row height = min of both native heights at half-width (cap 220)
+       3 imgs — left 1 full height, right 2 stacked (Twitter-style)
+       4 imgs — 2×2 grid, each row height derived from its own images' ratios
+  ══════════════════════════════════════════ */
+  function computeImgLayout(imgs, totalW, gap) {
+    const n = imgs.length;
+    if (n === 0) return { cells: [], totalH: 0 };
+
+    function r(im) { return im.naturalHeight / Math.max(im.naturalWidth, 1); }
+
+    if (n === 1) {
+      const im = imgs[0];
+      const h = Math.round(totalW * (im.naturalHeight / Math.max(im.naturalWidth, 1)));
+      return { cells: [{ x: 0, y: 0, w: totalW, h, img: im, contain: true }], totalH: h };
+    }
+
+    if (n === 2) {
+      // Stack vertically — each image full width at its own native ratio
+      const h0 = Math.round(totalW * r(imgs[0]));
+      const h1 = Math.round(totalW * r(imgs[1]));
+      return {
+        cells: [
+          { x: 0, y: 0,          w: totalW, h: h0, img: imgs[0], contain: true },
+          { x: 0, y: h0 + gap,   w: totalW, h: h1, img: imgs[1], contain: true },
+        ],
+        totalH: h0 + gap + h1
+      };
+    }
+
+    if (n === 3) {
+      // Stack vertically — each image full width at its own native ratio
+      const h0 = Math.round(totalW * r(imgs[0]));
+      const h1 = Math.round(totalW * r(imgs[1]));
+      const h2 = Math.round(totalW * r(imgs[2]));
+      return {
+        cells: [
+          { x: 0, y: 0,                  w: totalW, h: h0, img: imgs[0], contain: true },
+          { x: 0, y: h0 + gap,           w: totalW, h: h1, img: imgs[1], contain: true },
+          { x: 0, y: h0 + gap + h1 + gap, w: totalW, h: h2, img: imgs[2], contain: true },
+        ],
+        totalH: h0 + gap + h1 + gap + h2
+      };
+    }
+
+    if (n === 4) {
+      // 2×2 grid — each image shown at its own full native ratio (contain, no crop)
+      const cw = Math.floor((totalW - gap) / 2);
+      const h0 = Math.round(cw * r(imgs[0]));
+      const h1 = Math.round(cw * r(imgs[1]));
+      const h2 = Math.round(cw * r(imgs[2]));
+      const h3 = Math.round(cw * r(imgs[3]));
+      const rowH0 = Math.max(h0, h1);
+      const rowH1 = Math.max(h2, h3);
+      return {
+        cells: [
+          { x: 0,        y: 0,            w: cw, h: rowH0, img: imgs[0], contain: true },
+          { x: cw + gap, y: 0,            w: cw, h: rowH0, img: imgs[1], contain: true },
+          { x: 0,        y: rowH0 + gap,  w: cw, h: rowH1, img: imgs[2], contain: true },
+          { x: cw + gap, y: rowH0 + gap,  w: cw, h: rowH1, img: imgs[3], contain: true },
+        ],
+        totalH: rowH0 + gap + rowH1
+      };
+    }
+
+    return { cells: [], totalH: 0 };
+  }
+
+  /* ══════════════════════════════════════════
+     CANVAS RENDER  (pure canvas — no external libs)
+  ══════════════════════════════════════════ */
+  async function renderCard(data, ratioKey, themeKey, mosaic = false) {
+    const DPR = Math.min(window.devicePixelRatio || 2, 3);
+    const W   = CARD_W;
+    const TW  = W - SIDE_PAD * 2;
+    const T   = THEMES[themeKey];
+
+    /* ── 1. Images ── */
+    const imgs = await loadImgs(data.tweetImages.slice(0, 4));
+    const imgLayout = computeImgLayout(imgs, TW, 5);
+    const imgBlockH = imgLayout.totalH > 0 ? imgLayout.totalH + 14 : 0;
+
+    /* ── 2. Font size ── */
+    const minCardH   = Math.round(W * RATIOS[ratioKey]);
+    const availForFs = imgBlockH > 0
+      ? Math.max(LH_MIN * 3, minCardH * 0.25)
+      : minCardH - Y_CONTENT - BOT_CHROME;
+    const textTarget = Math.max(LH_MIN * 3, availForFs * 0.9);
+    const fs  = autoFontSize(data.tweetText, TW, textTarget);
+    const LH  = fs * 1.72;
+
+    /* ── 3. Measure text ── */
+    const mctx = document.createElement('canvas').getContext('2d');
+    mctx.font = `400 ${fs}px ${FONT_STACK}`;
+    const lines = wrapLines(mctx, data.tweetText, TW);
+
+    /* ── 4. Card height ── */
+    const lhMult = T.lineHeightMult || 1.72;
+    const hasRealText = lines.some(l => l !== '');
+    const actualTextH = !hasRealText ? 0 : lines.reduce((acc, l, i) => {
+      if (l === '') return acc + (i > 0 && lines[i-1] !== '' ? fs * lhMult * 0.42 : 0);
+      return acc + fs * lhMult;
+    }, 0);
+    const contentH = actualTextH + imgBlockH;
+    const H = imgBlockH > 0
+      ? Y_CONTENT + contentH + BOT_CHROME
+      : Math.max(minCardH, Y_CONTENT + contentH + BOT_CHROME);
+
+    /* ── 5. Vertical center ── */
+    const extra  = Math.max(0, H - Y_CONTENT - contentH - BOT_CHROME);
+    const startY = Y_CONTENT + Math.floor(extra / 2);
+
+    /* ── Create canvas ── */
+    const canvas = document.createElement('canvas');
+    canvas.width  = W * DPR; canvas.height = H * DPR;
+    const ctx = canvas.getContext('2d');
+    ctx.scale(DPR, DPR);
+
+    /* Background */
+    const bg = ctx.createLinearGradient(0, 0, 0, H);
+    bg.addColorStop(0, T.bg0); bg.addColorStop(1, T.bg1);
+    ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+
+    /* ── Theme-specific rendering ── */
+    if (T.bgMesh) {
+      ctx.save();
+      const gm1=ctx.createRadialGradient(W*0.85,H*0.1,0,W*0.85,H*0.1,W*0.6);
+      gm1.addColorStop(0,T.meshC1); gm1.addColorStop(1,'transparent');
+      ctx.fillStyle=gm1; ctx.fillRect(0,0,W,H);
+      const gm2=ctx.createRadialGradient(W*0.1,H*0.88,0,W*0.1,H*0.88,W*0.55);
+      gm2.addColorStop(0,T.meshC2); gm2.addColorStop(1,'transparent');
+      ctx.fillStyle=gm2; ctx.fillRect(0,0,W,H);
+      ctx.restore();
+    }
+    if (T.rainbowStripe) {
+      const rs=ctx.createLinearGradient(0,0,W,0);
+      rs.addColorStop(0,T.accent); rs.addColorStop(0.5,T.accentEnd); rs.addColorStop(1,T.accentEnd2||T.accentEnd);
+      ctx.fillStyle=rs; ctx.fillRect(0,0,W,3);
+    }
+    if (T.editorialMode) { ctx.fillStyle='#1a1a1a'; ctx.fillRect(0,0,W,4); }
+    if (T.gradientBorder) {
+      const gb=ctx.createLinearGradient(0,0,W,H);
+      gb.addColorStop(0,'#6366f1'); gb.addColorStop(0.5,'#a855f7'); gb.addColorStop(1,'#ec4899');
+      ctx.save(); ctx.strokeStyle=gb; ctx.lineWidth=5;
+      rrPath(ctx,2.5,2.5,W-5,H-5,18); ctx.stroke(); ctx.restore();
+    }
+    if (!T.noDotGrid) {
+      ctx.save(); ctx.fillStyle=T.dot;
+      for (let gx=16;gx<W;gx+=22)
+        for (let gy=16;gy<H;gy+=22){ctx.beginPath();ctx.arc(gx,gy,.8,0,Math.PI*2);ctx.fill();}
+      ctx.restore();
+    }
+    if (!T.noTopStripe&&!T.rainbowStripe&&!T.editorialMode&&!T.gradientBorder) {
+      const ag=ctx.createLinearGradient(0,0,W,0);
+      ag.addColorStop(0,T.accent); ag.addColorStop(1,T.accentEnd);
+      ctx.fillStyle=ag; ctx.fillRect(0,0,W,2.5);
+    }
+
+    /* Watermark */
+    ctx.save(); ctx.globalAlpha=0.12; ctx.textAlign='center';
+    ctx.font=`400 9px ${FONT_STACK}`; ctx.fillStyle=T.sub;
+    ctx.fillText('QGxpZHVvZHVv', W/2, 14);
+    ctx.globalAlpha=1; ctx.textAlign='left'; ctx.restore();
+
+    /* Quote glyph */
+    if (!T.noQuoteMark && hasRealText) {
+      ctx.save();
+      ctx.font=`italic 72px "Georgia","STSong","Times New Roman",serif`;
+      ctx.fillStyle=T.quote;
+      ctx.fillText('“', SIDE_PAD-4, startY+58);
+      ctx.restore();
+    }
+
+    /* Body text */
+    const hasText = lines.some(l => l !== '');
+    const bodyWeight = T.titleWeight || '400';
+    const bodyLH = T.lineHeightMult ? fs * T.lineHeightMult : LH;
+    const activeFont=T.bodyFont||FONT_STACK;
+    ctx.font=`${bodyWeight} ${fs}px ${activeFont}`; ctx.fillStyle=T.text;
+    let ty = startY, prevEmpty = false;
+    for (const line of lines) {
+      if (line === '') { if (!prevEmpty) ty += bodyLH*0.42; prevEmpty=true; }
+      else { fillTextWithEmoji(ctx, line, SIDE_PAD, ty+fs); ty+=bodyLH; prevEmpty=false; }
+    }
+
+    /* Images */
+    if (imgLayout.totalH > 0) {
+      if (hasText) ty += 14;
+      for (const cell of imgLayout.cells) {
+        const cx=SIDE_PAD+cell.x, cy=ty+cell.y, cw=cell.w, ch=cell.h;
+        ctx.save(); rrPath(ctx,cx,cy,cw,ch,8); ctx.clip();
+        const im=cell.img;
+        if (cell.srcFrac !== undefined) {
+          const halfSrcW=im.naturalWidth*cell.srcFrac, srcX=im.naturalWidth*cell.srcX;
+          const sc=cw/halfSrcW;
+          ctx.drawImage(im, srcX,0,halfSrcW,im.naturalHeight, cx,cy+(ch-im.naturalHeight*sc)/2, cw,im.naturalHeight*sc);
+        } else if (cell.contain) {
+          const sc=Math.min(cw/im.naturalWidth,ch/im.naturalHeight);
+          ctx.drawImage(im, cx+(cw-im.naturalWidth*sc)/2, cy+(ch-im.naturalHeight*sc)/2, im.naturalWidth*sc,im.naturalHeight*sc);
+        } else {
+          const sc=Math.max(cw/im.naturalWidth,ch/im.naturalHeight);
+          ctx.drawImage(im, cx+(cw-im.naturalWidth*sc)/2, cy+(ch-im.naturalHeight*sc)/2, im.naturalWidth*sc,im.naturalHeight*sc);
+        }
+        ctx.restore();
+        ctx.save(); ctx.strokeStyle='rgba(0,0,0,.07)'; ctx.lineWidth=1;
+        rrPath(ctx,cx,cy,cw,ch,8); ctx.stroke(); ctx.restore();
+      }
+    }
+
+    /* Separator with X in gap */
+    const SEP_Y = H - BOT_PAD - AUTHOR_H - SEP_GAP;
+    ctx.save();
+    ctx.font=`700 11px Arial,sans-serif`;
+    const sepXW = ctx.measureText('𝕏').width;
+    const sepLabelW = sepXW + 18;
+    const sepCX = W/2;
+    const sepL = sepCX - sepLabelW/2, sepR = sepCX + sepLabelW/2;
+    ctx.strokeStyle=T.sep; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.moveTo(SIDE_PAD,SEP_Y); ctx.lineTo(sepL,SEP_Y); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(sepR,SEP_Y); ctx.lineTo(W-SIDE_PAD,SEP_Y); ctx.stroke();
+    ctx.globalAlpha=0.35; ctx.textAlign='center';
+    ctx.fillStyle=T.accent; ctx.fillText('𝕏',sepCX,SEP_Y+4);
+    ctx.globalAlpha=1; ctx.textAlign='left'; ctx.restore();
+
+    /* Author row */
+    const AY  = H - BOT_PAD - Math.round(AUTHOR_H/2);
+    const AVR = 22, AVX = SIDE_PAD + AVR;
+    ctx.save();
+    ctx.beginPath(); ctx.arc(AVX,AY,AVR,0,Math.PI*2); ctx.clip();
+    if (data.avatarSrc) {
+      try { const img=await fetchImgBlob(data.avatarSrc); ctx.drawImage(img,AVX-AVR,AY-AVR,AVR*2,AVR*2); }
+      catch { drawFallback(ctx,AVX,AY,AVR,data.displayName); }
+    } else drawFallback(ctx,AVX,AY,AVR,data.displayName);
+    ctx.restore();
+
+    const NX = SIDE_PAD + AVR*2 + 12;
+    const LINE1_Y = AY - 9, LINE2_Y = AY + 12;
+
+    /* Name + handle (line 1) */
+    const displayName = data.displayName||'Unknown';
+    let nfs = 13;
+    ctx.font=`700 ${nfs}px ${FONT_STACK}`;
+    const handleLabel = data.handle||'';
+    ctx.font=`400 10.5px ${FONT_STACK}`;
+    const hW = ctx.measureText('  '+handleLabel).width;
+    const nMaxW = W - SIDE_PAD - NX - hW - 6;
+    nfs=13; ctx.font=`700 ${nfs}px ${FONT_STACK}`;
+    while(ctx.measureText(displayName).width > nMaxW && nfs>8){nfs-=0.5;ctx.font=`700 ${nfs}px ${FONT_STACK}`;}
+    ctx.fillStyle=T.sub; ctx.fillText(displayName,NX,LINE1_Y);
+    const nW=ctx.measureText(displayName).width;
+    ctx.font=`400 10.5px ${FONT_STACK}`; ctx.fillStyle=T.meta;
+    ctx.fillText('  '+handleLabel,NX+nW,LINE1_Y);
+
+    /* time · likes · views (line 2) */
+    const likesStr=formatStat(data.likes), viewsStr=formatStat(data.views);
+    const l2=[data.timeStr,likesStr?'♥ '+likesStr:'',viewsStr?viewsStr+' views':''].filter(Boolean).join('  ·  ');
+    ctx.font=`400 10.5px ${FONT_STACK}`; ctx.fillStyle=T.meta;
+    ctx.fillText(l2,NX,LINE2_Y);
+
+    /* author row watermark removed */
+
+    /* Mosaic */
+    if (mosaic) {
+      ctx.font=`700 ${nfs}px ${FONT_STACK}`;
+      const mH=nfs+6, mW=ctx.measureText(displayName).width+hW+8;
+      applyRedact(ctx,NX-2,LINE1_Y-nfs-2,mW,mH,mosaic,T);
+    }
+
+    return canvas;
+  }
+
+  /* ══════════════════════════════════════════
+     DRAW HELPERS
+  ══════════════════════════════════════════ */
+  // Redaction effects
+  function applyRedact(ctx, x, y, w, h, mode, T) {
+    const DPR2 = window.devicePixelRatio || 2;
+    ctx.save();
+
+    if (mode === 'pixel') {
+      // Pixelate: sample every N px and fill block
+      const bs = 9;
+      for (let gx = x; gx < x + w; gx += bs) {
+        for (let gy = y; gy < y + h; gy += bs) {
+          const bw = Math.min(bs, x + w - gx);
+          const bh = Math.min(bs, y + h - gy);
+          const d = ctx.getImageData(
+            Math.round((gx + bw/2) * DPR2),
+            Math.round((gy + bh/2) * DPR2), 1, 1
+          ).data;
+          ctx.fillStyle = `rgb(${d[0]},${d[1]},${d[2]})`;
+          ctx.fillRect(gx, gy, bw, bh);
+        }
+      }
+    } else if (mode === 'blur') {
+      // Real blur: copy region to tiny offscreen canvas then scale back up
+      const sc = 8;  // downscale factor — bigger = blurrier
+      const sw = Math.max(1, Math.round(w / sc));
+      const sh = Math.max(1, Math.round(h / sc));
+      const tmp = document.createElement('canvas');
+      tmp.width = sw; tmp.height = sh;
+      const tctx = tmp.getContext('2d');
+      // Draw the region downscaled
+      tctx.drawImage(ctx.canvas,
+        x * DPR2, y * DPR2, w * DPR2, h * DPR2,
+        0, 0, sw, sh
+      );
+      // Draw back upscaled (nearest-neighbour = pixelated / blurry)
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(tmp, 0, 0, sw, sh, x, y, w, h);
+      ctx.imageSmoothingEnabled = true;
+    } else if (mode === 'bar') {
+      // Fully opaque dark bar
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = '#111111';
+      rrPath(ctx, x, y, w, h, 3); ctx.fill();
+    } else if (mode === 'partial') {
+      // Left 60% pixelated, right side fades out
+      const coverW = Math.round(w * 0.6);
+      const bs = 9;
+      try {
+        for (let gx = x; gx < x + coverW; gx += bs) {
+          for (let gy = y; gy < y + h; gy += bs) {
+            const bw = Math.min(bs, x + coverW - gx);
+            const bh = Math.min(bs, y + h - gy);
+            const d = ctx.getImageData(
+              Math.round((gx + bw/2) * DPR2),
+              Math.round((gy + bh/2) * DPR2), 1, 1
+            ).data;
+            ctx.fillStyle = `rgb(${d[0]},${d[1]},${d[2]})`;
+            ctx.fillRect(gx, gy, bw, bh);
+          }
+        }
+      } catch {
+        ctx.globalAlpha = 1; ctx.fillStyle = '#111';
+        ctx.fillRect(x, y, coverW, h);
+      }
+      // Fade the right remainder back to background
+      const grad = ctx.createLinearGradient(x + coverW - 10, y, x + w + 8, y);
+      grad.addColorStop(0, 'rgba(255,255,255,0)');
+      grad.addColorStop(1, T.bg0);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = grad;
+      ctx.fillRect(x + coverW - 10, y, w - coverW + 18, h);
+    }
+
+    ctx.restore();
+  }
+
+  const LH_MIN = 11 * 1.72;
+
+  // ── Emoji via Twemoji PNG (most reliable cross-platform method) ──
+  // Splits text into emoji / non-emoji segments.
+  // Emoji are fetched from Twemoji CDN and drawn as images.
+  // Non-emoji use the current ctx.font.
+
+  const EMOJI_RE = /(\p{Emoji_Presentation}|\p{Extended_Pictographic})/gu;
+  const _emojiCache = {};  // url → HTMLImageElement
+
+  function emojiToCodepoint(emoji) {
+    // Convert emoji string to Twemoji filename (e.g. "😂" → "1f602")
+    const codepoints = [];
+    for (const char of emoji) {
+      const cp = char.codePointAt(0);
+      if (cp !== 0xFE0F) codepoints.push(cp.toString(16)); // skip variation selector
+    }
+    return codepoints.join('-');
+  }
+
+  function loadEmojiImg(emoji) {
+    const cp = emojiToCodepoint(emoji);
+    if (_emojiCache[cp]) return Promise.resolve(_emojiCache[cp]);
+    // Render emoji on a real DOM-attached canvas — only way to get system emoji fonts
+    return new Promise(res => {
+      const size = 64;
+      const ec = document.createElement('canvas');
+      ec.width = size; ec.height = size;
+      // Must be in real DOM for system fonts (incl. emoji) to work
+      ec.style.cssText = 'position:fixed;top:-999px;left:-999px;opacity:0;pointer-events:none';
+      document.body.appendChild(ec);
+      const ectx = ec.getContext('2d');
+      ectx.font = `${size * 0.72}px sans-serif`;
+      ectx.textBaseline = 'alphabetic';
+      ectx.fillText(emoji, 2, size * 0.82);
+      document.body.removeChild(ec);
+      _emojiCache[cp] = ec;
+      res(ec);
+    });
+  }
+
+  function splitEmoji(text) {
+    const parts = [];
+    let last = 0, m;
+    const re = new RegExp(EMOJI_RE.source, 'gu');
+    while ((m = re.exec(text)) !== null) {
+      if (m.index > last) parts.push({ t: text.slice(last, m.index), emoji: false });
+      parts.push({ t: m[0], emoji: true });
+      last = m.index + m[0].length;
+    }
+    if (last < text.length) parts.push({ t: text.slice(last), emoji: false });
+    return parts;
+  }
+
+  // Async: load all emoji images needed for a text block upfront
+  async function preloadEmoji(text) {
+    const parts = splitEmoji(text);
+    const results = await Promise.allSettled(
+      parts.filter(p => p.emoji).map(p => loadEmojiImg(p.t))
+    );
+    results.forEach((r, i) => {
+      if (r.status === 'rejected')
+        console.warn('[ShareCard emoji] failed to load:', parts.filter(p => p.emoji)[i]?.t, r.reason);
+    });
+  }
+
+  // Sync draw: emoji images must be preloaded first
+  function fillTextWithEmoji(ctx, text, x, y) {
+    const baseFont = ctx.font;
+    const sizeMatch = baseFont.match(/(\d+(?:\.\d+)?px)/);
+    const fs = sizeMatch ? parseFloat(sizeMatch[1]) : 16;
+    const parts = splitEmoji(text);
+    let cx = x;
+    for (const part of parts) {
+      if (!part.t) continue;
+      if (!part.emoji) {
+        ctx.font = baseFont;
+        ctx.fillText(part.t, cx, y);
+        cx += ctx.measureText(part.t).width;
+      } else {
+        const cp = emojiToCodepoint(part.t);
+        const img = _emojiCache[cp];
+        const size = fs * 1.15;
+        if (img) {
+          ctx.drawImage(img, cx, y - fs * 0.88, size, size);
+        } else {
+          // Fallback: try plain text if image not loaded
+          ctx.font = `${fs}px sans-serif`;
+          ctx.fillText(part.t, cx, y);
+          ctx.font = baseFont;
+        }
+        cx += size;
+      }
+    }
+    return cx - x;
+  }
+
+  function measureTextWithEmoji(ctx, text) {
+    const baseFont = ctx.font;
+    const sizeMatch = baseFont.match(/(\d+(?:\.\d+)?px)/);
+    const fs = sizeMatch ? parseFloat(sizeMatch[1]) : 16;
+    const parts = splitEmoji(text);
+    let w = 0;
+    for (const part of parts) {
+      if (!part.t) continue;
+      if (!part.emoji) w += ctx.measureText(part.t).width;
+      else w += fs * 1.15;
+    }
+    return w;
+  }
+
+
+  function rrPath(ctx, x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y); ctx.lineTo(x + w - r, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+    ctx.lineTo(x + w, y + h - r);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+    ctx.lineTo(x + r, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+    ctx.lineTo(x, y + r);
+    ctx.quadraticCurveTo(x, y, x + r, y);
+    ctx.closePath();
+  }
+
+  function drawFallback(ctx, cx, cy, r, name) {
+    const pal = ['#3b82f6', '#8b5cf6', '#ec4899', '#f59e0b', '#10b981'];
+    ctx.fillStyle = pal[(name || 'X').charCodeAt(0) % pal.length];
+    ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.font = `700 ${r}px sans-serif`;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText((name || 'X')[0].toUpperCase(), cx, cy);
+    ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+  }
+
+  // drawHeart removed — now using unicode ♥ text glyph
+
+  // drawBarChart removed — now using unicode ◎ text glyph
+
+  /* ══════════════════════════════════════════
+     CLIPBOARD
+  ══════════════════════════════════════════ */
+  function copyToClipboard(canvas) {
+    return new Promise((res, rej) => {
+      canvas.toBlob(async blob => {
+        if (!blob) return rej(new Error('toBlob'));
+        try { await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]); res(); }
+        catch (e) { rej(e); }
+      }, 'image/png');
+    });
+  }
+
+  /* ══════════════════════════════════════════
+     MODAL
+  ══════════════════════════════════════════ */
+  async function showModal(data) {
+    document.getElementById('sc-ov')?.remove();
+    const ov = document.createElement('div');
+    ov.id = 'sc-ov';
+
+    const rPills = Object.keys(RATIOS)
+      .map(k => `<button class="sc-pill${k === DEFAULT_RATIO ? ' on' : ''}" data-r="${k}">${k}</button>`)
+      .join('');
+    const tPills = Object.entries(THEMES)
+      .map(([k, t]) => `<button class="sc-pill${k === DEFAULT_THEME ? ' on' : ''}" data-th="${k}">${t.label}</button>`)
+      .join('');
+
+    ov.innerHTML = `
+      <div id="sc-inner">
+        <div id="sc-ctrl">${rPills}<div class="sc-div"></div>${tPills}<div class="sc-div"></div><button class="sc-pill" data-mosaic="1" id="sc-mosaic-btn">打码</button></div>
+        <div id="sc-cvwrap"></div>
+        <div class="sc-acts">
+          <span class="sc-toast" id="sc-toast">✓ 已复制到剪贴板</span>
+          <button class="sc-ab g" id="sc-cp">复制</button>
+          <button class="sc-ab p" id="sc-dl">⬇ 下载</button>
+          <button class="sc-ab g" id="sc-cl">关闭</button>
+        </div>
+      </div>`;
+    document.body.appendChild(ov);
+
+    const wrap  = document.getElementById('sc-cvwrap');
+    const toast = document.getElementById('sc-toast');
+    let curCanvas = null, curRatio = DEFAULT_RATIO, curTheme = DEFAULT_THEME, curMosaic = false;
+
+    function ping(msg = '✓ 已复制到剪贴板') {
+      toast.textContent = msg; toast.classList.add('on');
+      setTimeout(() => toast.classList.remove('on'), 2600);
+    }
+
+    async function build(ratio, theme) {
+      wrap.innerHTML = '';
+      const ph = document.createElement('div');
+      const minH = Math.round(CARD_W * RATIOS[ratio]);
+      ph.style.cssText = `width:${CARD_W}px;height:${minH}px;background:rgba(255,255,255,.04);border-radius:16px;display:flex;align-items:center;justify-content:center;color:rgba(255,255,255,.25);font:13px sans-serif`;
+      ph.textContent = '生成中…'; wrap.appendChild(ph);
+      try {
+        const canvas = await renderCard(data, ratio, theme, curMosaic);
+        curCanvas = canvas;
+        wrap.innerHTML = ''; wrap.appendChild(canvas);
+        try { await copyToClipboard(canvas); ping(); } catch {}
+      } catch (e) {
+        console.error('[ShareCard render]', e);
+        wrap.innerHTML = ''; ph.textContent = '生成失败'; wrap.appendChild(ph);
+      }
+    }
+
+    ov.querySelectorAll('.sc-pill[data-r]').forEach(btn => btn.addEventListener('click', async () => {
+      ov.querySelectorAll('.sc-pill[data-r]').forEach(b => b.classList.remove('on'));
+      btn.classList.add('on'); curRatio = btn.dataset.r; await build(curRatio, curTheme);
+    }));
+    ov.querySelectorAll('.sc-pill[data-th]').forEach(btn => btn.addEventListener('click', async () => {
+      ov.querySelectorAll('.sc-pill[data-th]').forEach(b => b.classList.remove('on'));
+      btn.classList.add('on'); curTheme = btn.dataset.th; await build(curRatio, curTheme);
+    }));
+
+    // Mosaic modes: false → 'pixel' → 'blur' → 'bar' → 'partial' → false
+    const MOSAIC_MODES = [false, 'pixel', 'blur', 'bar', 'partial'];
+    const MOSAIC_LABELS = { false: '打码', pixel: '马赛克', blur: '模糊', bar: '黑条', partial: '半遮' };
+    const mosaicBtn = document.getElementById('sc-mosaic-btn');
+    mosaicBtn.addEventListener('click', async () => {
+      const idx = MOSAIC_MODES.indexOf(curMosaic);
+      curMosaic = MOSAIC_MODES[(idx + 1) % MOSAIC_MODES.length];
+      mosaicBtn.textContent = MOSAIC_LABELS[curMosaic];
+      mosaicBtn.classList.toggle('on', curMosaic !== false);
+      await build(curRatio, curTheme);
+    });
+
+    document.getElementById('sc-cp').onclick = async () => {
+      if (!curCanvas) return;
+      try { await copyToClipboard(curCanvas); ping(); } catch { alert('复制失败，请使用下载按钮。'); }
+    };
+    document.getElementById('sc-dl').onclick = () => {
+      if (!curCanvas) return;
+      const a = document.createElement('a');
+      a.download = `tweet-${curRatio.replace(':', 'x')}-${curTheme}-${Date.now()}.png`;
+      a.href = curCanvas.toDataURL('image/png'); a.click();
+    };
+    const close = () => ov.remove();
+    document.getElementById('sc-cl').onclick = close;
+    ov.addEventListener('click', e => { if (e.target === ov) close(); });
+    document.addEventListener('keydown', function esc(e) {
+      if (e.key === 'Escape') { close(); document.removeEventListener('keydown', esc); }
+    });
+
+    await build(DEFAULT_RATIO, DEFAULT_THEME);
+  }
+
+  /* ══════════════════════════════════════════
+     INJECT BUTTON
+  ══════════════════════════════════════════ */
+  // Multi-select icon
+  const ICON_MULTI = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 17h7M17 14v7"/></svg>`;
+
+  // Preview button icon (grid card)
+  const ICON_CARD = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M3 9h18M9 21V9"/></svg>`;
+  // Quick-copy button icon (clipboard)
+  const ICON_COPY = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
+
+  function injectButton(article) {
+    if (article.hasAttribute(BTN_ATTR)) return;
+    article.setAttribute(BTN_ATTR, '1');
+    const bar = article.querySelector('[role="group"]');
+    if (!bar) return;
+
+    // ── Button 1: preview modal ──
+    const btnPreview = document.createElement('button');
+    btnPreview.className = 'sc-btn'; btnPreview.title = '生成分享卡片（预览）';
+    btnPreview.innerHTML = ICON_CARD;
+    btnPreview.addEventListener('click', async e => {
+      e.stopPropagation(); e.preventDefault();
+      btnPreview.disabled = true;
+      btnPreview.innerHTML = `<span style="opacity:.35;font-size:11px">…</span>`;
+      try {
+        await showModal(await extractTweetData(article));
+      } catch (err) {
+        console.error('[ShareCard preview]', err);
+        alert('生成失败，请重试。');
+      } finally {
+        btnPreview.disabled = false;
+        btnPreview.innerHTML = ICON_CARD;
+      }
+    });
+
+    // ── Button 2: quick copy (no modal, default ratio+theme) ──
+    const btnCopy = document.createElement('button');
+    btnCopy.className = 'sc-btn'; btnCopy.title = '生成并复制（不预览）';
+    btnCopy.innerHTML = ICON_COPY;
+    btnCopy.addEventListener('click', async e => {
+      e.stopPropagation(); e.preventDefault();
+      btnCopy.disabled = true;
+      btnCopy.innerHTML = `<span style="opacity:.35;font-size:11px">…</span>`;
+      try {
+        const data = await extractTweetData(article);
+        const lightKeys=THEME_KEYS.filter(k=>k!=='ink');
+        const randTheme=lightKeys[Math.floor(Math.random()*lightKeys.length)];
+        const canvas = await renderCard(data, DEFAULT_RATIO, randTheme);
+        await copyToClipboard(canvas);
+        // Brief visual feedback on the button itself
+        btnCopy.innerHTML = `<span style="color:#4ade80;font-size:11px">✓</span>`;
+        setTimeout(() => {
+          btnCopy.innerHTML = ICON_COPY;
+        }, 1400);
+      } catch (err) {
+        console.error('[ShareCard copy]', err);
+        alert('复制失败，请使用预览按钮。');
+        btnCopy.innerHTML = ICON_COPY;
+      } finally {
+        btnCopy.disabled = false;
+      }
+    });
+
+    // ── Button 3: enter multi-select mode ──
+    const btnMulti = document.createElement('button');
+    btnMulti.className = 'sc-btn'; btnMulti.title = '多选推文生成合并卡片';
+    btnMulti.innerHTML = `${ICON_MULTI}`;
+    btnMulti.addEventListener('click', e => {
+      e.stopPropagation(); e.preventDefault();
+      toggleMultiMode(true);
+      updateMultiBar();
+    });
+
+    bar.appendChild(btnPreview);
+    bar.appendChild(btnCopy);
+    bar.appendChild(btnMulti);
+
+    // Overlay for multi-select click target
+    const overlay = document.createElement('div');
+    overlay.className = 'sc-sel-overlay';
+    article.appendChild(overlay);
+    article.addEventListener('click', e => onArticleClick(e, article), true);
+  }
+
+  /* ══════════════════════════════════════════
+     OBSERVER
+  ══════════════════════════════════════════ */
+  /* ══════════════════════════════════════════
+     MULTI-SELECT
+  ══════════════════════════════════════════ */
+  let multiMode = false;
+  const selected = new Map(); // article → tweetData
+
+  function toggleMultiMode(on) {
+    multiMode = on;
+    document.querySelectorAll('article[data-testid="tweet"]').forEach(a => {
+      if (on) { a.classList.add('sc-selectable'); }
+      else     { a.classList.remove('sc-selectable','sc-selected'); }
+    });
+    if (!on) {
+      selected.clear();
+      document.getElementById('sc-multibar')?.remove();
+    }
+  }
+
+  function updateMultiBar() {
+    let bar = document.getElementById('sc-multibar');
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.id = 'sc-multibar';
+      document.body.appendChild(bar);
+    }
+    const n = selected.size;
+    bar.innerHTML = `
+      <span class="sc-mc">已选 <b>${n}</b> 条</span>
+      <button class="sc-mb p" id="sc-mg-btn" ${n===0?'disabled':''}>生成卡片</button>
+      <button class="sc-mb g" id="sc-mc-btn">取消</button>
+    `;
+    document.getElementById('sc-mc-btn').onclick = () => toggleMultiMode(false);
+    document.getElementById('sc-mg-btn').onclick = async () => {
+      if (selected.size === 0) return;
+      const items = [...selected.values()];
+      toggleMultiMode(false);
+      await showMultiModal(items);
+    };
+  }
+
+  function onArticleClick(e, article) {
+    if (!multiMode) return;
+    e.stopPropagation(); e.preventDefault();
+    if (selected.has(article)) {
+      selected.delete(article);
+      article.classList.remove('sc-selected');
+    } else {
+      extractTweetData(article).then(data => {
+        selected.set(article, data);
+        article.classList.add('sc-selected');
+        updateMultiBar();
+      });
+      return; // bar updates async
+    }
+    updateMultiBar();
+  }
+
+  async function renderMultiCard(items, ratioKey, themeKey) {
+    const DPR = Math.min(window.devicePixelRatio || 2, 3);
+    const T   = THEMES[themeKey];
+    const W   = CARD_W;
+    const TW  = W - SIDE_PAD * 2;
+    const FS  = 14;
+    const LH  = FS * 1.72;
+    const SEP = 20;  // gap between tweets (each side of divider)
+
+    // Load all images upfront
+    const IMG_GAP = 5;
+    const allImgLayouts = [];
+    for (const data of items) {
+      const imgs = await loadImgs((data.tweetImages || []).slice(0, 4));
+      allImgLayouts.push(computeImgLayout(imgs, TW, IMG_GAP));
+    }
+
+    // Simulate drawing to get exact height
+    const mctx = document.createElement('canvas').getContext('2d');
+    mctx.font = `400 ${FS}px ${FONT_STACK}`;
+
+    const itemLayouts = [];
+    let simY = TOP_PAD + 20;  // mirrors curY start
+
+    for (let i = 0; i < items.length; i++) {
+      const data = items[i];
+      const lines = wrapLines(mctx, data.tweetText || '', TW);
+      // text block
+      let ty = simY;
+      let prev = false;
+      for (const l of lines) {
+        if (l === '') { if (!prev) ty += LH * 0.42; prev = true; }
+        else { ty += LH; prev = false; }
+      }
+      simY = ty;
+      // images
+      const imgLayout = allImgLayouts[i];
+      if (imgLayout.totalH > 0) { simY += 14; simY += imgLayout.totalH; }
+      // meta
+      simY += 14;   // gap above stats
+      simY += 18;   // stats → author
+      simY += 8;    // author bottom margin
+      itemLayouts.push({ lines });
+      // separator
+      if (i < items.length - 1) { simY += SEP; simY += SEP; }
+    }
+
+    const H = simY + 16;  // 16px final bottom padding
+
+    const canvas = document.createElement('canvas');
+    canvas.width  = W * DPR;
+    canvas.height = H * DPR;
+    const ctx = canvas.getContext('2d');
+    ctx.scale(DPR, DPR);
+
+    // Background
+    const bg = ctx.createLinearGradient(0, 0, 0, H);
+    bg.addColorStop(0, T.bg0); bg.addColorStop(1, T.bg1);
+    ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+
+    // Top stripe
+    if (T.noTopStripe) {
+      ctx.strokeStyle = T.sep; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(SIDE_PAD, 2); ctx.lineTo(W - SIDE_PAD, 2); ctx.stroke();
+    } else {
+      const ag = ctx.createLinearGradient(0, 0, W, 0);
+      ag.addColorStop(0, T.accent); ag.addColorStop(1, T.accentEnd);
+      ctx.fillStyle = ag; ctx.fillRect(0, 0, W, 3);
+    }
+
+    // Watermark
+    ctx.save(); ctx.globalAlpha = 0.12; ctx.textAlign = 'center';
+    ctx.font = `400 9px ${FONT_STACK}`; ctx.fillStyle = T.sub;
+    ctx.fillText('QGxpZHVvZHVv', W / 2, TOP_PAD + 10);
+    ctx.restore();
+
+    let curY = TOP_PAD + 20;
+
+    for (let i = 0; i < items.length; i++) {
+      const data = items[i];
+      const { lines } = itemLayouts[i];
+
+      // Tweet text
+      ctx.font = `400 ${FS}px ${FONT_STACK}`; ctx.fillStyle = T.text;
+      let ty = curY;
+      let prev = false;
+      for (const line of lines) {
+        if (line === '') { if (!prev) ty += LH * 0.42; prev = true; }
+        else { fillTextWithEmoji(ctx, line, SIDE_PAD, ty + FS); ty += LH; prev = false; }
+      }
+      curY = ty;
+
+      // Images
+      const imgLayout = allImgLayouts[i];
+      if (imgLayout.totalH > 0) {
+        curY += 14;
+        for (const cell of imgLayout.cells) {
+          const cx = SIDE_PAD + cell.x, cy = curY + cell.y;
+          ctx.save(); rrPath(ctx, cx, cy, cell.w, cell.h, 8); ctx.clip();
+          const im = cell.img;
+          if (cell.contain) {
+            const sc = Math.min(cell.w / im.naturalWidth, cell.h / im.naturalHeight);
+            ctx.drawImage(im, cx+(cell.w-im.naturalWidth*sc)/2, cy+(cell.h-im.naturalHeight*sc)/2, im.naturalWidth*sc, im.naturalHeight*sc);
+          } else {
+            const sc = Math.max(cell.w / im.naturalWidth, cell.h / im.naturalHeight);
+            ctx.drawImage(im, cx+(cell.w-im.naturalWidth*sc)/2, cy+(cell.h-im.naturalHeight*sc)/2, im.naturalWidth*sc, im.naturalHeight*sc);
+          }
+          ctx.restore();
+          ctx.save(); ctx.strokeStyle='rgba(0,0,0,.07)'; ctx.lineWidth=1;
+          rrPath(ctx, cx, cy, cell.w, cell.h, 8); ctx.stroke(); ctx.restore();
+        }
+        curY += imgLayout.totalH;
+      }
+
+      // Stats + author block  (14px gap above)
+      curY += 14;
+
+      // Stats line (time · likes · views)
+      const likesStr = formatStat(data.likes);
+      const viewsStr = formatStat(data.views);
+      const statsLine = [data.timeStr, likesStr ? '♥ ' + likesStr : '', viewsStr ? viewsStr + ' views' : ''].filter(Boolean).join('  ·  ');
+      ctx.font = `400 10.5px ${FONT_STACK}`; ctx.fillStyle = T.meta;
+      ctx.fillText(statsLine, SIDE_PAD, curY);
+      curY += 18;  // gap to author line
+
+      // Author: name  @handle
+      ctx.font = `700 12px ${FONT_STACK}`; ctx.fillStyle = T.sub;
+      const nameW = ctx.measureText(data.displayName || '').width;
+      ctx.fillText(data.displayName || '', SIDE_PAD, curY);
+      ctx.font = `400 10.5px ${FONT_STACK}`; ctx.fillStyle = T.meta;
+      ctx.fillText('  ' + (data.handle || ''), SIDE_PAD + nameW, curY);
+      curY += 8;  // bottom padding of item
+
+      // Separator with centred 𝕏 (not after last)
+      if (i < items.length - 1) {
+        curY += SEP;
+        ctx.save();
+        ctx.font = `700 11px Arial,sans-serif`;
+        const sxW   = ctx.measureText('𝕏').width;
+        const sGap  = sxW + 18;
+        const sCX   = W / 2;
+        ctx.strokeStyle = T.sep; ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(SIDE_PAD, curY); ctx.lineTo(sCX - sGap/2, curY); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(sCX + sGap/2, curY); ctx.lineTo(W - SIDE_PAD, curY); ctx.stroke();
+        ctx.globalAlpha = 0.38; ctx.textAlign = 'center';
+        ctx.fillStyle = T.accent;
+        ctx.fillText('𝕏', sCX, curY + 4);
+        ctx.restore();
+        curY += SEP;
+      }
+    }
+
+    return canvas;
+  }
+
+  async function showMultiModal(items) {
+    document.getElementById('sc-ov')?.remove();
+    const ov = document.createElement('div');
+    ov.id = 'sc-ov';
+
+    const tPills = Object.entries(THEMES)
+      .map(([k,t]) => `<button class="sc-pill${k===DEFAULT_THEME?' on':''}" data-th="${k}">${t.label}</button>`)
+      .join('');
+
+    ov.innerHTML = `
+      <div id="sc-inner">
+        <div id="sc-ctrl"><span style="font-size:11px;color:rgba(255,255,255,.5);padding:0 6px">${items.length} 条推文</span><div class="sc-div"></div>${tPills}</div>
+        <div id="sc-cvwrap"></div>
+        <div class="sc-acts">
+          <span class="sc-toast" id="sc-toast">✓ 已复制</span>
+          <button class="sc-ab g" id="sc-cp">复制</button>
+          <button class="sc-ab p" id="sc-dl">⬇ 下载</button>
+          <button class="sc-ab g" id="sc-cl">关闭</button>
+        </div>
+      </div>`;
+    document.body.appendChild(ov);
+
+    const wrap = document.getElementById('sc-cvwrap');
+    const toast = document.getElementById('sc-toast');
+    let curCanvas = null, curTheme = DEFAULT_THEME;
+
+    function ping(msg='✓ 已复制') { toast.textContent=msg; toast.classList.add('on'); setTimeout(()=>toast.classList.remove('on'),2600); }
+
+    async function build(theme) {
+      wrap.innerHTML = '';
+      const ph = document.createElement('div');
+      ph.style.cssText = `width:${CARD_W}px;height:200px;background:rgba(255,255,255,.04);border-radius:16px;display:flex;align-items:center;justify-content:center;color:rgba(255,255,255,.25);font:13px sans-serif`;
+      ph.textContent = '生成中…'; wrap.appendChild(ph);
+      try {
+        const canvas = await renderMultiCard(items, DEFAULT_RATIO, theme);
+        curCanvas = canvas; wrap.innerHTML=''; wrap.appendChild(canvas);
+        try { await copyToClipboard(canvas); ping(); } catch {}
+      } catch(e) { console.error(e); ph.textContent='生成失败'; }
+    }
+
+    ov.querySelectorAll('.sc-pill[data-th]').forEach(btn => btn.addEventListener('click', async () => {
+      ov.querySelectorAll('.sc-pill[data-th]').forEach(b=>b.classList.remove('on'));
+      btn.classList.add('on'); curTheme=btn.dataset.th; await build(curTheme);
+    }));
+    document.getElementById('sc-cp').onclick = async () => { try{await copyToClipboard(curCanvas);ping();}catch{alert('复制失败');} };
+    document.getElementById('sc-dl').onclick = () => { if(!curCanvas)return; const a=document.createElement('a'); a.download=`multi-${Date.now()}.png`; a.href=curCanvas.toDataURL('image/png'); a.click(); };
+    const close = () => ov.remove();
+    document.getElementById('sc-cl').onclick = close;
+    ov.addEventListener('click', e=>{ if(e.target===ov) close(); });
+    document.addEventListener('keydown', function esc(e){ if(e.key==='Escape'){close();document.removeEventListener('keydown',esc);} });
+
+    await build(DEFAULT_THEME);
+  }
+
+
+    function scan() { document.querySelectorAll('article[data-testid="tweet"]').forEach(injectButton); }
+  function init() {
+    injectStyles(); scan();
+    new MutationObserver(scan).observe(document.body, { childList: true, subtree: true });
+    // Block clicks on analytics links — they trigger the 浏览量 popup
+    document.addEventListener('click', e => {
+      if (e.target.closest('a[href*="/analytics"]')) {
+        e.stopImmediatePropagation();
+        e.preventDefault();
+      }
+    }, true);
+  }
+  document.readyState === 'loading'
+    ? document.addEventListener('DOMContentLoaded', init)
+    : init();
+})();
